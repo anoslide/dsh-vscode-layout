@@ -30,8 +30,60 @@ const PERSONA_SECTION = "user:global-persona";
 const PERSONA_ORDER = 1;
 /** MCP server 运行时管理（~/.dsh/mcp-servers.json，动态挂载 dsh-mcp-client）。 */
 const MCP_STATE_FILE = join(homedir(), ".dsh", "mcp-servers.json");
+/** 项目级 MCP 声明文件（Claude Code 同款 .mcp.json，mcpServers 字段）。 */
+const PROJECT_MCP_FILE = ".mcp.json";
+/** 项目级 MCP 中被用户忽略（关闭/删除）的 server id（写入用户状态文件，不改项目文件）。 */
+const MCP_DISABLED_PROJECT_KEY = "disabledProjectServers";
 /** 全局 skill 目录（~/.dsh/skills）。 */
 const SKILLS_ROOT = join(homedir(), ".dsh", "skills");
+
+// ── 多来源 Skill 发现（对齐官方 dsh-skill-filesystem 的 rank 语义 + 业界 Agent Skills 目录）──
+// rank 数字越小优先级越高；同名 skill 只保留 rank 最小的一份。
+const SKILL_ROOT_RANKS = {
+	"project-dsh": 100,
+	"project-agents": 200,
+	"project-claude": 210,
+	"custom": 300,
+	"user-dsh": 400,
+	"user-agents": 500,
+	"user-claude": 510
+};
+const SKILL_ROOT_LEVELS = {
+	"project-dsh": "项目",
+	"project-agents": "项目",
+	"project-claude": "项目",
+	"custom": "自定义",
+	"user-dsh": "用户",
+	"user-agents": "用户",
+	"user-claude": "用户"
+};
+/** 用户级 skill 根（始终扫描）。 */
+function userSkillRoots() {
+	return [
+		{ source: "user-dsh", path: SKILLS_ROOT },
+		{ source: "user-agents", path: join(homedir(), ".agents", "skills") },
+		{ source: "user-claude", path: join(homedir(), ".claude", "skills") }
+	];
+}
+/** 项目级 skill 根（依赖当前活跃会话的 cwd，找不到则跳过）。 */
+function projectSkillRoots(projectRoot) {
+	if (projectRoot === null) return [];
+	return [
+		{ source: "project-dsh", path: join(projectRoot, ".dsh", "skills") },
+		{ source: "project-agents", path: join(projectRoot, ".agents", "skills") },
+		{ source: "project-claude", path: join(projectRoot, ".claude", "skills") }
+	];
+}
+/** 向上找 .git 确定项目根（与官方 findProjectRoot 一致；找不到返回 cwd 自身）。 */
+function findProjectRoot(cwd) {
+	let current = cwd;
+	while (true) {
+		if (existsSync(join(current, ".git"))) return current;
+		const parent = dirname(current);
+		if (parent === current) return cwd;
+		current = parent;
+	}
+}
 
 function sendJson(res, code, value) {
 	const body = JSON.stringify(value);
@@ -208,6 +260,64 @@ let rootCtx = null;
 let mcpClientModulePromise = null;
 let mcpServers = [];
 let mcpDisposers = new Map(); // id → disposer
+let activeProjectRoot = null; // 当前活跃会话的项目根（每次请求前刷新）
+async function sessionsProjectRoot() {
+	// 1) 活跃会话（浏览器正开着的）
+	try {
+		const sessions = rootCtx?.get("sessions");
+		const list = typeof sessions?.list === "function" ? sessions.list() : [];
+		for (let i = list.length - 1; i >= 0; i--) {
+			const cwd = list[i]?.header?.cwd;
+			if (typeof cwd === "string" && cwd.length > 0 && existsSync(cwd)) return findProjectRoot(cwd);
+		}
+	} catch {}
+	// 2) 持久化会话（冷启动/无活跃会话时的最近工作目录；目录已删除则跳过）
+	try {
+		const persistence = rootCtx?.get("sessionPersistence");
+		if (typeof persistence?.list === "function") {
+			const metaList = await persistence.list();
+			for (let i = metaList.length - 1; i >= 0; i--) {
+				const cwd = metaList[i]?.cwd;
+				if (typeof cwd === "string" && cwd.length > 0 && existsSync(cwd)) return findProjectRoot(cwd);
+			}
+		}
+	} catch {}
+	// 3) 退回 dsh web 启动目录
+	try {
+		if (typeof process.cwd() === "string" && process.cwd().length > 0 && existsSync(process.cwd())) return findProjectRoot(process.cwd());
+	} catch {}
+	return null;
+}
+/** 读取项目级 .mcp.json（Claude Code 同款格式：mcpServers 字段，key = serverName）。 */
+async function loadProjectMCPServers() {
+	if (activeProjectRoot === null) return [];
+	const file = join(activeProjectRoot, PROJECT_MCP_FILE);
+	let raw;
+	try {
+		raw = JSON.parse(await readFile(file, "utf8"));
+	} catch {
+		return [];
+	}
+	const declared = raw?.mcpServers;
+	if (typeof declared !== "object" || declared === null) return [];
+	return Object.entries(declared).map(([serverName, cfg]) => {
+		const name = String(serverName);
+		const command = Array.isArray(cfg?.command) ? cfg.command.map(String) : typeof cfg?.command === "string" ? [cfg.command] : [];
+		const transport = cfg?.url ? "streamable-http" : "stdio";
+		return {
+			id: name,
+			serverName: name,
+			transport,
+			command: command[0] ?? "",
+			args: command.slice(1),
+			env: cfg?.env && typeof cfg.env === "object" ? Object.fromEntries(Object.entries(cfg.env).map(([k, v]) => [k, String(v)])) : {},
+			url: typeof cfg?.url === "string" ? cfg.url : "",
+			headers: cfg?.headers && typeof cfg.headers === "object" ? Object.fromEntries(Object.entries(cfg.headers).map(([k, v]) => [k, String(v)])) : {},
+			enabled: true,
+			source: "project"
+		};
+	});
+}
 function loadMCPClientModule() {
 	if (mcpClientModulePromise === null) {
 		mcpClientModulePromise = (async () => {
@@ -218,16 +328,38 @@ function loadMCPClientModule() {
 	return mcpClientModulePromise;
 }
 async function loadMCPState() {
+	// 状态文件缺失 = 空清单（继续合并项目级 .mcp.json）；解析失败才整体放弃
+	let raw = null;
 	try {
-		const raw = JSON.parse(await readFile(MCP_STATE_FILE, "utf8"));
-		mcpServers = Array.isArray(raw?.servers) ? raw.servers : [];
-	} catch {
-		mcpServers = [];
+		raw = JSON.parse(await readFile(MCP_STATE_FILE, "utf8"));
+	} catch (error) {
+		if (error?.code !== "ENOENT") {
+			console.error(`[dsh-host-files] mcp state 解析失败: ${error instanceof Error ? error.message : String(error)}`);
+			return;
+		}
 	}
+	mcpServers = Array.isArray(raw?.servers) ? raw.servers : [];
+	for (const server of mcpServers) if (server.source === void 0) server.source = "user";
+	// 合并项目级 .mcp.json：同名时项目级优先（声明式来源，权限由用户机器自治）
+	activeProjectRoot = await sessionsProjectRoot();
+	const projectServers = await loadProjectMCPServers();
+	const disabled = new Set(Array.isArray(raw?.[MCP_DISABLED_PROJECT_KEY]) ? raw[MCP_DISABLED_PROJECT_KEY] : []);
+	const byId = new Map(mcpServers.map((s) => [s.id, s]));
+	for (const server of projectServers) {
+		if (disabled.has(server.id)) continue;
+		server.enabled = true;
+		byId.set(server.id, server);
+	}
+	mcpServers = [...byId.values()];
 }
 async function saveMCPState() {
 	await mkdir(dirname(MCP_STATE_FILE), { recursive: true });
-	await writeFile(MCP_STATE_FILE, JSON.stringify({ version: 1, servers: mcpServers }, null, 2), "utf8");
+	const disabledProjectServers = mcpServers.filter((s) => s.source === "project" && !s.enabled).map((s) => s.id);
+	await writeFile(MCP_STATE_FILE, JSON.stringify({
+		version: 1,
+		servers: mcpServers.filter((s) => s.source !== "project"),
+		...disabledProjectServers.length > 0 ? { [MCP_DISABLED_PROJECT_KEY]: disabledProjectServers } : {}
+	}, null, 2), "utf8");
 }
 function mcpConfigOf(server) {
 	const base = {
@@ -269,29 +401,44 @@ function mcpPublicView(server) {
 		args: server.args,
 		url: server.url,
 		enabled: server.enabled !== false,
+		source: server.source ?? "user",
 		hasEnv: !!(server.env && Object.keys(server.env).length > 0)
 	};
 }
 
-// ── Skill 管理（~/.dsh/skills；开关 = SKILL.md ↔ SKILL.md.disabled 改名，删除走回收站）──
-async function listSkills() {
+// ── Skill 管理（多来源：项目 .dsh/.agents/.claude + 用户 ~/.dsh/~/.agents/~/.claude；
+//    开关 = SKILL.md ↔ SKILL.md.disabled 改名，删除走回收站）──
+async function scanSkillRoot(root) {
 	const out = [];
 	let entries = [];
 	try {
-		entries = await readdir(SKILLS_ROOT, { withFileTypes: true });
+		entries = await readdir(root.path, { withFileTypes: true });
 	} catch {
 		return out;
 	}
 	for (const entry of entries) {
-		const full = join(SKILLS_ROOT, entry.name);
+		const full = join(root.path, entry.name);
 		if (entry.isDirectory()) {
-			if (existsSync(join(full, "SKILL.md"))) out.push({ name: entry.name, path: full, enabled: true, kind: "dir" });
-			else if (existsSync(join(full, "SKILL.md.disabled"))) out.push({ name: entry.name, path: full, enabled: false, kind: "dir" });
+			if (existsSync(join(full, "SKILL.md"))) out.push({ name: entry.name, path: full, enabled: true, kind: "dir", source: root.source });
+			else if (existsSync(join(full, "SKILL.md.disabled"))) out.push({ name: entry.name, path: full, enabled: false, kind: "dir", source: root.source });
 		} else if (entry.isFile()) {
-			if (entry.name.endsWith(".md")) out.push({ name: entry.name, path: full, enabled: true, kind: "file" });
-			else if (entry.name.endsWith(".md.disabled")) out.push({ name: entry.name.slice(0, -".disabled".length), path: full, enabled: false, kind: "file" });
+			if (entry.name.endsWith(".md")) out.push({ name: entry.name, path: full, enabled: true, kind: "file", source: root.source });
+			else if (entry.name.endsWith(".md.disabled")) out.push({ name: entry.name.slice(0, -".disabled".length), path: full, enabled: false, kind: "file", source: root.source });
 		}
 	}
+	return out;
+}
+async function listSkills() {
+	activeProjectRoot = await sessionsProjectRoot();
+	const roots = [...projectSkillRoots(activeProjectRoot), ...userSkillRoots()];
+	const best = new Map(); // name → skill（rank 小者胜）
+	for (const root of roots) {
+		for (const skill of await scanSkillRoot(root)) {
+			const prev = best.get(skill.name);
+			if (prev === void 0 || SKILL_ROOT_RANKS[root.source] < SKILL_ROOT_RANKS[prev.source]) best.set(skill.name, skill);
+		}
+	}
+	const out = [...best.values()].map((s) => ({ ...s, level: SKILL_ROOT_LEVELS[s.source] }));
 	out.sort((a, b) => a.name.localeCompare(b.name));
 	return out;
 }
@@ -398,7 +545,8 @@ function apply(ctx) {
 				return sendJson(res, 200, { ok: true, skills: await listSkills() });
 			}
 			if (url.pathname === "/vscode-files/mcp" && req.method === "GET") {
-				return sendJson(res, 200, { ok: true, servers: mcpServers.map(mcpPublicView) });
+				activeProjectRoot = await sessionsProjectRoot();
+				return sendJson(res, 200, { ok: true, projectRoot: activeProjectRoot, servers: mcpServers.map(mcpPublicView) });
 			}
 			if (url.pathname === "/vscode-files/skills/toggle" || url.pathname === "/vscode-files/skills/delete"
 				|| url.pathname === "/vscode-files/mcp/toggle" || url.pathname === "/vscode-files/mcp/delete"
@@ -429,8 +577,15 @@ function apply(ctx) {
 						return sendJson(res, 200, { ok: true, enabled: server.enabled });
 					}
 					if (url.pathname === "/vscode-files/mcp/delete") {
-						await unmountMCP(body?.id);
-						mcpServers = mcpServers.filter((s) => s.id !== body?.id);
+						const server = mcpServers.find((s) => s.id === body?.id);
+						if (server === void 0) return sendJson(res, 404, { ok: false, error: "server not found" });
+						await unmountMCP(server.id);
+						if (server.source === "project") {
+							// 项目级 server 是声明式来源（.mcp.json 与仓库同行）：删除 = 永久忽略，不改项目文件
+							server.enabled = false;
+						} else {
+							mcpServers = mcpServers.filter((s) => s.id !== body?.id);
+						}
 						await saveMCPState();
 						return sendJson(res, 200, { ok: true });
 					}

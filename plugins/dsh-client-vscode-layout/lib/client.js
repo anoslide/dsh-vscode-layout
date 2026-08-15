@@ -373,6 +373,7 @@ window.__ModuleLoader__.load({
 			".vk_mgrRow{display:flex;align-items:center;gap:10px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:8px 12px;background:var(--dsw-specific-input-fill,var(--dsw-specific-sidebar-fill))}",
 			".vk_mgrInfo{flex:1;min-width:0}",
 			".vk_mgrName{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+			".vk_mgrSrc{flex:none;margin-left:8px;font-size:10.5px;font-weight:500;color:var(--dsw-alias-label-secondary);border:1px solid var(--dsw-alias-border-l1);border-radius:4px;padding:1px 6px;vertical-align:2px}",
 			".vk_mgrMeta{font-size:11.5px;color:var(--dsw-alias-label-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}",
 			".vk_mgrBadge{flex:none;font-size:11px;border-radius:999px;padding:2px 9px;font-weight:600}",
 			".vk_mgrBadgeOn{color:#73c991;background:rgba(115,201,145,.14)}",
@@ -1138,16 +1139,16 @@ window.__ModuleLoader__.load({
 			};
 			return h("div", { className: "vk_personaSection" },
 				h("div", { className: "vk_mgrHead" },
-					h("div", { className: "vk_personaDesc", style: { flex: 1 } }, "管理 ~/.dsh/skills 下的全局 Skill（目录含 SKILL.md，或单文件 .md）。关闭 = 标记 .disabled，不删除内容。"),
+					h("div", { className: "vk_personaDesc", style: { flex: 1 } }, "多来源扫描：项目 .dsh/.agents/.claude/skills + 用户 ~/.dsh/~/.agents/~/.claude/skills（目录含 SKILL.md，或单文件 .md）。同名取项目级优先；关闭 = 标记 .disabled，不删除内容。"),
 					h("button", { className: "vk_mgrBtn", onClick: refresh, disabled: busy }, "刷新")
 				),
 				err !== null ? h("div", { className: "vk_personaMsg vk_personaMsgErr" }, String(err)) : null,
 				skills === null ? h("div", { className: "vk_mgrEmpty" }, "加载中…")
-					: skills.length === 0 ? h("div", { className: "vk_mgrEmpty" }, "暂无全局 Skill（~/.dsh/skills 为空）")
+					: skills.length === 0 ? h("div", { className: "vk_mgrEmpty" }, "暂无 Skill（项目或用户级目录均为空）")
 					: h("div", { className: "vk_mgrList" },
 						skills.map((s) => h("div", { key: s.path, className: "vk_mgrRow" },
 							h("div", { className: "vk_mgrInfo" },
-								h("div", { className: "vk_mgrName" }, s.name),
+								h("div", { className: "vk_mgrName" }, s.name, h("span", { className: "vk_mgrSrc" }, s.level + " · " + s.source)),
 								h("div", { className: "vk_mgrMeta" }, (s.kind === "dir" ? "目录" : "单文件") + " · " + s.path)
 							),
 							h("span", { className: "vk_mgrBadge " + (s.enabled ? "vk_mgrBadgeOn" : "vk_mgrBadgeOff") }, s.enabled ? "开启" : "关闭"),
@@ -1219,7 +1220,7 @@ window.__ModuleLoader__.load({
 			};
 			return h("div", { className: "vk_personaSection" },
 				h("div", { className: "vk_mgrHead" },
-					h("div", { className: "vk_personaDesc", style: { flex: 1 } }, "管理 MCP server（~/.dsh/mcp-servers.json，含密钥，请勿外传）。开关即时生效，无需重启。"),
+					h("div", { className: "vk_personaDesc", style: { flex: 1 } }, "用户级 MCP 存 ~/.dsh/mcp-servers.json（含密钥，请勿外传）；项目级来自 <项目>/.mcp.json（声明式，删除 = 忽略，不改项目文件）。开关即时生效，无需重启。"),
 					h("button", { className: "vk_mgrBtn", onClick: () => setShowAdd(!showAdd) }, showAdd ? "取消添加" : "＋ 添加 MCP"),
 					h("button", { className: "vk_mgrBtn", onClick: refresh, disabled: busy }, "刷新")
 				),
@@ -1253,12 +1254,14 @@ window.__ModuleLoader__.load({
 					: h("div", { className: "vk_mgrList" },
 						servers.map((s) => h("div", { key: s.id, className: "vk_mgrRow" },
 							h("div", { className: "vk_mgrInfo" },
-								h("div", { className: "vk_mgrName" }, s.serverName),
+								h("div", { className: "vk_mgrName" }, s.serverName, h("span", { className: "vk_mgrSrc" }, s.source === "project" ? "项目 · .mcp.json" : "用户")),
 								h("div", { className: "vk_mgrMeta" }, (s.transport === "stdio" ? (s.command || "stdio") : (s.url || "http")) + (s.hasEnv ? " · 含环境变量" : ""))
 							),
 							h("span", { className: "vk_mgrBadge " + (s.enabled ? "vk_mgrBadgeOn" : "vk_mgrBadgeOff") }, s.enabled ? "开启" : "关闭"),
 							h("button", { className: "vk_mgrBtn", disabled: busy, onClick: () => act(s.id, "toggle") }, s.enabled ? "关闭" : "开启"),
-							h("button", { className: "vk_mgrBtn vk_mgrBtnDanger", disabled: busy, onClick: () => { if (window.confirm("确定删除 MCP「" + s.serverName + "」？")) act(s.id, "delete"); } }, "删除")
+							s.source !== "project"
+								? h("button", { className: "vk_mgrBtn vk_mgrBtnDanger", disabled: busy, onClick: () => { if (window.confirm("确定删除 MCP「" + s.serverName + "」？")) act(s.id, "delete"); } }, "删除")
+								: null
 						))
 					)
 			);
