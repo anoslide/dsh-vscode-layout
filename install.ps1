@@ -16,8 +16,14 @@ if (-not $dshCmd) {
     exit 1
 }
 
-# 1) 定位全局 dsh 包目录（Windows 默认 %APPDATA%\npm\node_modules）
-$globalRoot = Join-Path $env:APPDATA 'npm\node_modules'
+# 1) 定位全局 dsh 包目录（优先用 npm 查询，兼容 Scoop/Volta/nvm 等自定义安装）
+$globalRoot = $null
+if (Get-Command npm -ErrorAction SilentlyContinue) {
+    $globalRoot = (& npm root -g) 2>$null | Select-Object -First 1
+}
+if (-not $globalRoot -or -not (Test-Path (Join-Path $globalRoot '@deepseek-ai\dsh'))) {
+    $globalRoot = Join-Path $env:APPDATA 'npm\node_modules'
+}
 $dshPkg = Join-Path $globalRoot '@deepseek-ai\dsh'
 if (-not (Test-Path $dshPkg)) {
     Write-Host "未找到全局 dsh 包目录: $dshPkg" -ForegroundColor Yellow
