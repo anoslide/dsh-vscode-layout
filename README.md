@@ -11,6 +11,7 @@
 - **双模式**：全屏对话 / 分栏视图一键切换
 - **对话增强**：工具详情与思考内容限高内滚、斜杠命令汉化、**非多模态模型的图片发送桥接**（自动转本地路径 → 视觉 MCP 识图）
 - **设置面板管理**：全局人设（所有会话生效）、Skill 开关/删除、MCP 开关/删除/添加（动态挂载，即时生效）
+- **Skill/MCP 多来源发现**：项目级 + 用户级多目录（`.dsh` / `.agents` / `.claude` × `skills`，MCP 支持项目 `.mcp.json`），与 Claude Code / opencode 等 Agent Skills 规范兼容
 - **全局人设**：类似 Claude Code 的全局 CLAUDE.md，~/.dsh/global-persona.md 注入所有会话系统提示，改后即时生效（右栏「⚙ 人设」编辑）
 - **桌面启动器**（Windows）：Edge app 模式独立窗口、自动拉起/隐藏服务、一键停止、自定义应用图标
 
@@ -54,9 +55,11 @@
 | 内容 | 位置 | 说明 |
 |---|---|---|
 | profile 补丁配置 | ~/.dsh/profiles/web/cordis.patch.yml | 复制仓库模板，只挂载自研插件，无密钥 |
-| MCP server | ~/.dsh/mcp-servers.json | 设置面板「MCP 管理」添加/开关/删除（含密钥，勿提交仓库） |
+| MCP server（用户级） | ~/.dsh/mcp-servers.json | 设置面板「MCP 管理」添加/开关/删除（含密钥，勿提交仓库） |
+| MCP server（项目级） | \<项目根>/.mcp.json | 与仓库同行（Claude Code 同款 mcpServers 字段），自动挂载；面板关闭/删除 = 记录到用户状态文件忽略，不改项目文件 |
 | 全局人设 | ~/.dsh/global-persona.md | 设置面板「全局人设」编辑 |
-| 全局 Skill | ~/.dsh/skills | 设置面板「Skill 管理」开关/删除 |
+| Skill（用户级） | ~/.dsh/skills、~/.agents/skills、~/.claude/skills | 设置面板「Skill 管理」开关/删除（多来源合并，同名取项目级优先） |
+| Skill（项目级） | \<项目根>/.dsh/skills、/.agents/skills、/.claude/skills | 项目根 = 当前活跃会话 cwd（向上找 .git），无会话时取最近会话/启动目录 |
 
 > 仓库内所有配置文件均为脱敏模板/示例，真实密钥只存在于本机 ~/.dsh。
 ## 魔改清单
@@ -73,6 +76,15 @@
 ### 3. VS Code 式布局（自研插件）
 左「文件/会话」双 Tab + 中多标签查看器（高亮/行号/编辑/持久化）+ 右「对话/详情」Tab，
 替换官方 layout 插件（`dsh-web-app/cordis.patch.yml` 指向自研包，位置不变保注册顺序）。
+
+### 3.5 Skill/MCP 多来源发现（自研插件）
+- **Skill**：项目级（`<项目>/.dsh|.agents|.claude/skills`）+ 用户级（`~/.dsh|~/.agents|~/.claude/skills`）
+  六根扫描合并（rank 同官方 dsh-skill-filesystem：项目 > 用户），同名取项目级优先，
+  与 Claude Code / opencode 的 Agent Skills 目录规范互通；开关仍用 `SKILL.md ↔ .disabled` 改名，不删内容
+- **MCP**：用户级 `~/.dsh/mcp-servers.json`（动态挂载）+ 项目级 `<项目>/.mcp.json`
+  （Claude Code 同款 `mcpServers` 字段，与仓库同行，自动挂载）；项目级关闭/删除不改项目文件，
+  记入用户状态文件的 `disabledProjectServers` 忽略列表
+- 项目根 = 当前活跃会话 cwd 向上找 `.git`（无活跃会话时退回最近会话 / dsh web 启动目录）
 
 ### 4. 对话体验补丁
 - 工具详情 / 思考内容限高 480px 内部滚动（`dsh-client-ui-tool`、`dsh-client-ui-conversation`）
